@@ -277,6 +277,8 @@ jobs:
 {"error":"invalid api key"}
 ```
 
+`purge` 和 `upload-ssl` 也會檢查回應是否為 `ok: true` 的 JSON。若沒有節點確認清除、回應模式不符，或選擇性清除缺少 `removed`，`purge` 會失敗且不寫入輸出。部分節點成功時會顯示警告，`removed` 只計入已確認的節點；`0` 代表沒有符合的快取。
+
 `pages-deploy` 的錯誤會帶上伺服器的錯誤訊息與 `code`：
 
 ```

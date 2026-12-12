@@ -95,9 +95,19 @@ runs:
       run: |
         set -euo pipefail
 
-        echo "::add-mask::${FURCDN_API_KEY}"
-        if [ -n "${FURCDN_CERT}" ]; then echo "::add-mask::${FURCDN_CERT}"; fi
-        if [ -n "${FURCDN_KEY}" ]; then echo "::add-mask::${FURCDN_KEY}"; fi
+        mask_input() {
+          local value="${1//'%'/'%25'}"
+          value="${value//$'\r'/'%0D'}"
+          printf '::add-mask::%s\n' "${value//$'\n'/'%0A'}"
+        }
+        if [ -z "${FURCDN_API_KEY}" ]; then
+          echo '::error::api-key is required.'
+          exit 1
+        fi
+        mask_input "${FURCDN_API_KEY}"
+        if [ -n "${FURCDN_CERT}" ]; then mask_input "${FURCDN_CERT}"; fi
+        if [ -n "${FURCDN_KEY}" ]; then mask_input "${FURCDN_KEY}"; fi
+        FURCDN_BASE_URL="${FURCDN_BASE_URL%/}"
 
         # ── 選擇性清除的共用限制（與 API 相同，提早失敗） ──────
         readonly PURGE_MAX_ENTRIES=100        # urls + prefixes + patterns 總筆數上限
@@ -136,22 +146,15 @@ runs:
           jq -R -s -c 'split("\n") | map(select(length > 0))'
         }
 
-        # 從 API 回應取欄位；非 JSON 或缺少欄位時回空字串，不讓 step 失敗。
-        json_field() {
-          local value
-          value="$(jq -r "$1" <<<"${2}" 2>/dev/null)" || value=""
-          printf '%s' "${value}"
-        }
-
         case "${FURCDN_ACTION}" in
-          purge|upload-ssl|pages-deploy) ;;
+          purge|upload-ssl) ;;
           *)
             echo "::error::Unknown action '${FURCDN_ACTION}'. Use 'purge', 'upload-ssl' or 'pages-deploy'."
             exit 1
             ;;
         esac
 
-        if ! [[ "${FURCDN_DOMAIN_ID}" =~ ^[0-9]+$ ]]; then
+        if ! [[ "${FURCDN_DOMAIN_ID}" =~ ^0*[1-9][0-9]*$ ]]; then
           echo "::error::domain-id must be a positive integer (got '${FURCDN_DOMAIN_ID}')."
           exit 1
         fi
@@ -175,6 +178,7 @@ runs:
             fi
 
             if [ "${purge_count}" -eq 0 ]; then
+              expected_mode=all
               echo "Purging cache for domain ${FURCDN_DOMAIN_ID}..."
               http_code=$(curl -sS \
                 -o "${response_file}" \
@@ -183,6 +187,7 @@ runs:
                 -H "Authorization: Bearer ${FURCDN_API_KEY}" \
                 "${FURCDN_BASE_URL}/api/v1/domains/${FURCDN_DOMAIN_ID}/purge")
             else
+              expected_mode=selective
               echo "Purging ${purge_count} selected cache entries for domain ${FURCDN_DOMAIN_ID}..."
               urls_json="$(printf '%s' "${purge_urls}" | purge_json_array)"
               prefixes_json="$(printf '%s' "${purge_prefixes}" | purge_json_array)"
@@ -223,32 +228,44 @@ runs:
 
         body="$(cat "${response_file}")"
 
-        if [ "${http_code}" -ge 400 ]; then
+        if [[ "${http_code}" != 2?? ]]; then
           echo "::error::FurCDN API returned HTTP ${http_code}"
           echo "${body}"
           exit 1
         fi
 
-        echo "HTTP ${http_code}"
-        echo "${body}"
+        if ! jq -se 'length == 1 and .[0].ok == true' <<<"${body}" >/dev/null 2>&1; then
+          echo "::error::FurCDN API did not confirm ${FURCDN_ACTION} (HTTP ${http_code})."
+          exit 1
+        fi
 
         if [ "${FURCDN_ACTION}" = "purge" ]; then
-          purge_mode="$(json_field '.mode // empty' "${body}")"
-          purge_success="$(json_field '.success // empty' "${body}")"
-          purge_total="$(json_field '.total // empty' "${body}")"
-          purge_removed="$(json_field 'if has("removed") then (.removed | tostring) else empty end' "${body}")"
-          if [ -n "${purge_mode}" ]; then
-            echo "清除模式：${purge_mode}（成功 ${purge_success:-?}/${purge_total:-?} 個節點）"
+          if ! counts=$(jq -er --arg mode "${expected_mode}" '
+            def count: type == "number" and . >= 0 and . == floor;
+            select(.mode == $mode and (.success | count) and (.total | count)
+              and .success > 0 and .success <= .total
+              and ($mode == "all" or (.removed | count)))
+            | [.success, .total, (if $mode == "selective" then .removed else "" end)] | @tsv
+          ' <<<"${body}"); then
+            echo '::error::No nodes confirmed the requested purge or the response was incomplete.'
+            exit 1
+          fi
+          read -r purge_success purge_total purge_removed <<<"${counts}"
+          echo "清除模式：${expected_mode}（成功 ${purge_success}/${purge_total} 個節點）"
+          if [[ "${purge_success}" != "${purge_total}" ]]; then
+            echo "::warning::Only ${purge_success}/${purge_total} nodes confirmed the purge."
           fi
           if [ -n "${purge_removed}" ]; then
             echo "已清除 ${purge_removed} 筆快取項目"
           fi
           {
-            echo "mode=${purge_mode}"
+            echo "mode=${expected_mode}"
             echo "removed=${purge_removed}"
           } >> "${GITHUB_OUTPUT}"
         fi
 
+        echo "HTTP ${http_code}"
+        echo "${body}"
         {
           echo 'result<<__FURCDN_EOF__'
           printf '%s\n' "${body}"

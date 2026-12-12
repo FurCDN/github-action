@@ -329,13 +329,16 @@ run_inline() {
 }
 
 set_response <<'JSON'
-{"status":200,"body":{"ok":true}}
+{"status":200,"body":{"ok":true,"mode":"all","total":2,"success":2}}
 JSON
 rm -f "${SERVER_ROOT}/request.json"
 if run_inline purge 123; then ok "purge 成功"; else bad "purge 成功"; fi
 assert_equals "$(jq -r '.path' "${REQUEST}")" "/api/v1/domains/123/purge" "purge endpoint 不變"
-assert_contains "${OUT}" '{"ok":true}' "purge 的 result output 不變"
+assert_contains "${OUT}" '{"ok":true,"mode":"all","total":2,"success":2}' 'preserve the purge result'
 
+set_response <<'JSON'
+{"status":200,"body":{"ok":true}}
+JSON
 rm -f "${SERVER_ROOT}/request.json"
 if run_inline upload-ssl 123 "CERT-PEM" "KEY-PEM"; then ok "upload-ssl 成功"; else bad "upload-ssl 成功"; fi
 assert_equals "$(jq -r '.path' "${REQUEST}")" "/api/v1/domains/123/ssl" "upload-ssl endpoint 不變"

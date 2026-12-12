@@ -156,8 +156,8 @@ run_purge() {
   env \
     FURCDN_ACTION="purge" \
     FURCDN_API_KEY="fck_test_key" \
-    FURCDN_DOMAIN_ID="123" \
-    FURCDN_BASE_URL="${BASE}" \
+    FURCDN_DOMAIN_ID="${DOMAIN_ID-123}" \
+    FURCDN_BASE_URL="${BASE}/" \
     FURCDN_PURGE_URLS="${URLS-}" \
     FURCDN_PURGE_PREFIXES="${PREFIXES-}" \
     FURCDN_PURGE_PATTERNS="${PATTERNS-}" \
@@ -263,16 +263,28 @@ assert_contains "${LOG}" "::error::" "輸出 ::error::"
 assert_contains "${LOG}" "2048" "錯誤訊息提到 2048"
 if [[ -f "${SERVER_ROOT}/request.json" ]]; then bad "超長項目不應呼叫 API"; else ok "超長項目不呼叫 API"; fi
 
-# ── 9. 非 JSON 回應不崩潰 ────────────────────────────────
-echo "9. 非 JSON 回應（例如反向代理頁面）"
-reset_request
-set_response <<'JSON'
-{"status":200,"rawBody":"OK"}
-JSON
+echo '9. Require positive confirmation before publishing outputs'
 URLS="" PREFIXES="" PATTERNS=""
-if run_purge; then ok "非 JSON 回應仍成功"; else bad "非 JSON 回應仍成功"; fi
-assert_equals "$(output_value mode)" "" "非 JSON 回應時 mode 為空"
-assert_equals "$(output_value removed)" "" "非 JSON 回應時 removed 為空"
+reset_request
+if DOMAIN_ID=0 run_purge || [[ -f "${SERVER_ROOT}/request.json" ]]; then bad 'reject id zero locally'; else ok 'reject id zero locally'; fi
+reject_response() {
+  set_response <<<"$2"
+  if run_purge || [[ -s "${OUT}" ]]; then bad "$1"; else ok "$1"; fi
+}
+reject_response 'redirect' '{"status":302,"body":{"ok":true,"mode":"all","total":1,"success":1}}'
+reject_response 'non-JSON response' '{"status":200,"rawBody":"OK"}'
+reject_response 'negative acknowledgement' '{"status":200,"body":{"ok":false,"mode":"all","total":1,"success":1}}'
+reject_response 'no online nodes' '{"status":200,"body":{"ok":true,"mode":"all","total":0,"success":0}}'
+reject_response 'all nodes failed' '{"status":200,"body":{"ok":true,"mode":"all","total":2,"success":0}}'
+URLS='/index.html'
+reject_response 'wrong mode' '{"status":200,"body":{"ok":true,"mode":"all","total":1,"success":1}}'
+reject_response 'missing removal count' '{"status":200,"body":{"ok":true,"mode":"selective","total":1,"success":1}}'
+set_response <<'JSON'
+{"status":200,"body":{"ok":true,"mode":"selective","total":2,"success":1,"removed":0}}
+JSON
+if run_purge; then ok 'partial purge'; else bad 'partial purge'; fi
+assert_contains "${LOG}" '::warning::Only 1/2' 'warn on partial success'
+assert_equals "$(output_value removed)" '0' 'preserve zero removals'
 
 # ── 10. 伺服器 400：錯誤訊息要透出 ───────────────────────
 echo "10. 伺服器 400（all 與 urls 併用）"
@@ -303,7 +315,7 @@ if env \
   FURCDN_PURGE_PREFIXES="${PREFIXES}" \
   FURCDN_PURGE_PATTERNS="${PATTERNS}" \
   FURCDN_CERT="CERT-PEM" \
-  FURCDN_KEY="KEY-PEM" \
+  FURCDN_KEY=$'KEY-PEM\r\nsecond%line\nEND' \
   GITHUB_OUTPUT="${OUT}" \
   bash "${INLINE}" >"${LOG}" 2>&1; then
   ok "upload-ssl 成功"
@@ -313,6 +325,7 @@ fi
 assert_equals "$(request_field '.path')" "/api/v1/domains/123/ssl" "upload-ssl endpoint 不變"
 assert_contains "${SERVER_ROOT}/body.bin" 'CERT-PEM' "upload-ssl body 含 cert"
 assert_not_contains "${OUT}" "mode=" "upload-ssl 不寫 purge outputs"
+assert_contains "${LOG}" '::add-mask::KEY-PEM%0D%0Asecond%25line%0AEND' 'escape multiline mask commands'
 
 # ── 12. 靜態檢查 inline 區塊 ─────────────────────────────
 echo "12. inline 區塊靜態檢查"
